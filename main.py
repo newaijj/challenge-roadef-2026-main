@@ -17,6 +17,7 @@ from checker_runner import run_checker, print_summary_report, save_results_json
 
 from path_enum import compute_ecmp_fractions, save_ecmp_cache, load_ecmp_cache
 from solver import CPLEXSolver
+from waypoint_filter import compute_waypoint_sets
 
 SOLVER_TIMEOUT_SECONDS = 60
 CACHE_DIR = 'cache'
@@ -26,7 +27,9 @@ def ensure_solutions_dir():
     os.makedirs('solutions', exist_ok=True)
 
 
-def solve_instance(instance_name: str, checker_path: str) -> Dict[str, Any]:
+def solve_instance(instance_name: str, checker_path: str,
+                   centrality_k: int = None,
+                   stretch_factor: float = None) -> Dict[str, Any]:
     net_file = f"setA/{instance_name}-net.json"
     tm_file = f"setA/{instance_name}-tm.json"
     scenario_file = f"setA/{instance_name}-scenario.json"
@@ -48,17 +51,42 @@ def solve_instance(instance_name: str, checker_path: str) -> Dict[str, Any]:
         save_ecmp_cache(flow_fractions_by_time, shortest_dist, cache_path)
         print(f"  Saved Phase 2 cache: {cache_path}")
 
+    # Phase 2b: optional waypoint filtering
+    # Build all-pairs forward/reverse distance dicts required by the filters.
+    # These are derived from shortest_dist which stores flat (s,t)->dist entries.
+    waypoint_sets = None
+    if centrality_k is not None or stretch_factor is not None:
+        nodes = network.nodes
+        # Reconstruct dist_from[u][v] and dist_to[v][u] from shortest_dist flat dict.
+        dist_from = {u: {} for u in nodes}
+        dist_to   = {v: {} for v in nodes}
+        for (s, t), d in shortest_dist.items():
+            dist_from[s][t] = d
+            dist_to[t][s]   = d
+
+        waypoint_sets = compute_waypoint_sets(
+            demands=traffic.demands,
+            nodes=nodes,
+            dist_from=dist_from,
+            dist_to=dist_to,
+            centrality_k=centrality_k,
+            stretch_factor=stretch_factor,
+            network=network if centrality_k is not None else None,
+        )
+
     # Phase 3: CPLEX solver (waypoint formulation)
     solver = CPLEXSolver(network, traffic, scenario, time_limit=SOLVER_TIMEOUT_SECONDS)
     try:
-        segment_paths = solver.build_and_solve(flow_fractions_by_time, shortest_dist)
+        segment_paths = solver.build_and_solve(
+            flow_fractions_by_time, shortest_dist, waypoint_sets=waypoint_sets
+        )
         if not segment_paths:
             raise RuntimeError("Solver returned empty solution")
     except Exception as e:
         print(f"CPLEX solver failed or not available: {e}. Falling back to direct routing.")
         # Greedy fallback: route each demand directly (source -> target), no intermediate waypoints
         segment_paths = {
-            (d_idx, t): [demand.source, demand.target]
+            (d_idx, t): []  # direct routing: no intermediate waypoints
             for d_idx, demand in enumerate(traffic.demands)
             for t in range(traffic.num_time_slots)
         }
@@ -96,6 +124,23 @@ def main():
         "--instance", "-i",
         help="Run a single instance, e.g. setA-03 or 3",
     )
+    parser.add_argument(
+        "--centrality-k", type=int, default=None, metavar="K",
+        help=(
+            "Restrict waypoints to the top-K nodes by directed weighted betweenness "
+            "centrality (global filter shared across all demands). "
+            "E.g. --centrality-k 20. Disabled by default."
+        ),
+    )
+    parser.add_argument(
+        "--stretch", type=float, default=None, metavar="S",
+        help=(
+            "Restrict waypoints to nodes within (1+S)*d* of the direct path for each "
+            "demand, where d* is the shortest-path distance from source to target. "
+            "S=0 keeps only on-path nodes; S=0.5 allows up to 50%% detour. "
+            "Disabled by default."
+        ),
+    )
     args = parser.parse_args()
 
     checker_path = 'checker/src/checker-v1.0.0-x86-64_linux'
@@ -116,7 +161,11 @@ def main():
     for instance in instances:
         print(f"Processing {instance}...")
         try:
-            res = solve_instance(instance, checker_path)
+            res = solve_instance(
+                instance, checker_path,
+                centrality_k=args.centrality_k,
+                stretch_factor=args.stretch,
+            )
             results.append(res)
             print(f"Done {instance}: status={res['status']}")
         except Exception as e:

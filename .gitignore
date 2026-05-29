@@ -61,5 +61,5 @@ htmlcov/
 # Generated output / images (keep solutions tracked but ignore large outputs if needed)
 *.png
 
-solutions/*.json
+solutions/**/*.json
 cache/*.pkl
