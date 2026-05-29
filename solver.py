@@ -46,6 +46,7 @@ Returns:
 from typing import Dict, Tuple
 from collections import defaultdict
 import math
+import time
 
 try:
     import cplex
@@ -61,7 +62,7 @@ _CON = 'C'
 
 
 class CPLEXSolver:
-    def __init__(self, network, traffic_matrix, scenario, time_limit: int = 300):
+    def __init__(self, network, traffic_matrix, scenario, time_limit: int = 60):
         self.network = network
         self.traffic = traffic_matrix
         self.scenario = scenario
@@ -90,10 +91,21 @@ class CPLEXSolver:
         nodes = net.nodes
         num_t = tm.num_time_slots
 
+        _t0 = time.perf_counter()
+
         cpx = cplex.Cplex()
         cpx.set_results_stream(None)
         cpx.set_log_stream(None)
         cpx.parameters.timelimit.set(self.time_limit)
+
+        # # Accept solutions within 1% of optimal (tight enough for MLU minimisation)
+        # cpx.parameters.mip.tolerances.mipgap.set(0.01)
+        # Emphasise finding feasible solutions fast over proving optimality
+        cpx.parameters.emphasis.mip.set(1)
+        # Aggressive MIR cuts (very effective for 0-1 polytopes with equality rows)
+        cpx.parameters.mip.cuts.mircut.set(2)
+        # # Polish the incumbent solution once the gap falls below 5%
+        # cpx.parameters.mip.polishafter.mipgap.set(0.05)
 
         # ------------------------------------------------------------------ #
         # Pre-compute valid (u,v) ECMP pairs per timestep                     #
@@ -104,6 +116,7 @@ class CPLEXSolver:
         # ------------------------------------------------------------------ #
         # Collect all variable names before adding them to CPLEX              #
         # ------------------------------------------------------------------ #
+        _t_var_collect_start = time.perf_counter()
         var_names, var_types, var_lb, var_ub = [], [], [], []
 
         # x[d,t,k,v]  for k in 1..max_seg-1
@@ -118,6 +131,8 @@ class CPLEXSolver:
                         var_lb.append(0.0); var_ub.append(1.0)
 
         # z[d,t,k,u,v]  for k in 1..max_seg-2, (u,v) in valid ECMP pairs or null
+        # Declared as continuous [0,1]: with marginal constraints the LP relaxation
+        # forces z to {0,1} at any integer x solution, so no branching on z is needed.
         z = {}  # (d,t,k,u,v) -> name
         for d_idx, demand in enumerate(tm.demands):
             tgt = demand.target
@@ -127,7 +142,7 @@ class CPLEXSolver:
                     for (u, v) in pairs:
                         name = f"z_{d_idx}_{t}_{k}_{u}_{v}"
                         z[(d_idx, t, k, u, v)] = name
-                        var_names.append(name); var_types.append(_BIN)
+                        var_names.append(name); var_types.append(_CON)
                         var_lb.append(0.0); var_ub.append(1.0)
 
         # Budget auxiliary variables (only when there are 2+ timesteps with budget)
@@ -169,7 +184,9 @@ class CPLEXSolver:
         var_names.append("u_max"); var_types.append(_CON)
         var_lb.append(0.0); var_ub.append(cplex.infinity)
 
+        _t_var_add_start = time.perf_counter()
         cpx.variables.add(names=var_names, types=var_types, lb=var_lb, ub=var_ub)
+        _t_sos_start = time.perf_counter()
 
         # SOS1 on x[d,t,k,*]: exactly one node per waypoint position.
         # Tells CPLEX to branch by choosing which element is 1, not by rounding each bit.
@@ -184,6 +201,7 @@ class CPLEXSolver:
         # ------------------------------------------------------------------ #
         # Constraints                                                          #
         # ------------------------------------------------------------------ #
+        _t_con_collect_start = time.perf_counter()
         lhs_list, senses_list, rhs_list = [], [], []
 
         def add(ind, coefs, sense, rhs):
@@ -335,6 +353,7 @@ class CPLEXSolver:
             # Sum of all budget auxiliary variables <= kappa
             add(budget_ind, budget_coef, 'L', float(kappa))
 
+        _t_con_add_start = time.perf_counter()
         cpx.linear_constraints.add(
             lin_expr=lhs_list,
             senses=senses_list,
@@ -344,10 +363,50 @@ class CPLEXSolver:
         # ------------------------------------------------------------------ #
         # Objective                                                            #
         # ------------------------------------------------------------------ #
+        _t_obj_start = time.perf_counter()
         cpx.objective.set_sense(cpx.objective.sense.minimize)
         cpx.objective.set_linear([("u_max", 1.0)])
 
+        # ------------------------------------------------------------------ #
+        # MIP warm start: direct routing (all waypoints = target).            #
+        # Gives CPLEX a feasible upper bound on u_max from node 0 of B&B.    #
+        # ------------------------------------------------------------------ #
+        start_vars, start_vals = [], []
+        for d_idx, demand in enumerate(tm.demands):
+            tgt = demand.target
+            for t in range(num_t):
+                for k in range(1, max_seg):
+                    for v in nodes:
+                        start_vars.append(x[(d_idx, t, k, v)])
+                        start_vals.append(1.0 if v == tgt else 0.0)
+        cpx.MIP_starts.add(SparsePair(ind=start_vars, val=start_vals),
+                           cpx.MIP_starts.effort_level.auto)
+
+        _t_solve_start = time.perf_counter()
         cpx.solve()
+        _t_solve_end = time.perf_counter()
+
+        # ------------------------------------------------------------------ #
+        # Timing report                                                        #
+        # ------------------------------------------------------------------ #
+        _t_extract_start = time.perf_counter()
+        _timings = {
+            "var_collect":  _t_var_add_start   - _t_var_collect_start,
+            "var_add":      _t_sos_start        - _t_var_add_start,
+            "sos_add":      _t_con_collect_start - _t_sos_start,
+            "con_collect":  _t_con_add_start    - _t_con_collect_start,
+            "con_add":      _t_obj_start        - _t_con_add_start,
+            "obj_warmstart":_t_solve_start      - _t_obj_start,
+            "cpx_solve":    _t_solve_end        - _t_solve_start,
+        }
+        _total_build = _t_solve_start - _t0
+        _total_all   = _t_solve_end   - _t0
+        print("\n=== CPLEX build/solve timing ===")
+        for _phase, _sec in _timings.items():
+            print(f"  {_phase:<18s} {_sec:7.3f}s  ({100*_sec/_total_all:5.1f}%)")
+        print(f"  {'--- build total':<18s} {_total_build:7.3f}s  ({100*_total_build/_total_all:5.1f}%)")
+        print(f"  {'--- TOTAL':<18s} {_total_all:7.3f}s")
+        print("================================\n")
 
         # ------------------------------------------------------------------ #
         # Solution extraction                                                  #

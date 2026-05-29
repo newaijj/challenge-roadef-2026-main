@@ -15,10 +15,12 @@ from data_parser import load_network, load_traffic_matrix, load_scenario, valida
 from solution_formatter import build_srpaths_from_waypoints, save_srpaths
 from checker_runner import run_checker, print_summary_report, save_results_json
 
-from path_enum import compute_ecmp_fractions
+from path_enum import compute_ecmp_fractions, save_ecmp_cache, load_ecmp_cache
 from solver import CPLEXSolver
 
 SOLVER_TIMEOUT_SECONDS = 60
+CACHE_DIR = 'cache'
+
 
 def ensure_solutions_dir():
     os.makedirs('solutions', exist_ok=True)
@@ -35,8 +37,16 @@ def solve_instance(instance_name: str, checker_path: str) -> Dict[str, Any]:
     scenario = load_scenario(scenario_file)
     validate_data_consistency(network, traffic)
 
-    # Phase 2: compute ECMP flow fractions per (s,t) pair at each timestep
-    flow_fractions_by_time, shortest_dist = compute_ecmp_fractions(network, scenario)
+    # Phase 2: load ECMP flow fractions from cache, or compute and save them
+    cache_path = os.path.join(CACHE_DIR, f"{instance_name}-ecmp.pkl")
+    if os.path.exists(cache_path):
+        print(f"  Loading Phase 2 cache: {cache_path}")
+        flow_fractions_by_time, shortest_dist = load_ecmp_cache(cache_path)
+    else:
+        flow_fractions_by_time, shortest_dist = compute_ecmp_fractions(network, scenario)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        save_ecmp_cache(flow_fractions_by_time, shortest_dist, cache_path)
+        print(f"  Saved Phase 2 cache: {cache_path}")
 
     # Phase 3: CPLEX solver (waypoint formulation)
     solver = CPLEXSolver(network, traffic, scenario, time_limit=SOLVER_TIMEOUT_SECONDS)
@@ -80,10 +90,27 @@ def solve_instance(instance_name: str, checker_path: str) -> Dict[str, Any]:
 
 
 def main():
-    # Expect checker binary at checker/src/checker-v1.0.0-x86-64_linux
+    import argparse
+    parser = argparse.ArgumentParser(description="Solve ROADEF 2026 instances.")
+    parser.add_argument(
+        "--instance", "-i",
+        help="Run a single instance, e.g. setA-03 or 3",
+    )
+    args = parser.parse_args()
+
     checker_path = 'checker/src/checker-v1.0.0-x86-64_linux'
     ensure_solutions_dir()
-    instances = [f"setA-{i:02d}" for i in range(1, 21)]
+
+    if args.instance:
+        # Accept bare numbers ("3"), zero-padded ("03"), or full names ("setA-03")
+        raw = args.instance.strip()
+        if raw.isdigit():
+            raw = f"setA-{int(raw):02d}"
+        elif not raw.startswith("setA-"):
+            raw = f"setA-{raw}"
+        instances = [raw]
+    else:
+        instances = [f"setA-{i:02d}" for i in range(1, 21)]
 
     results = []
     for instance in instances:

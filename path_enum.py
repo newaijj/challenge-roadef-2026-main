@@ -16,6 +16,26 @@ shortest_dist: dict[(s,t)] -> float
 from typing import Dict, Tuple, List
 import heapq
 import math
+import pickle
+
+
+def save_ecmp_cache(flow_fractions_by_time, shortest_dist, cache_path: str) -> None:
+    """Persist Phase 2 outputs to a pickle file."""
+    with open(cache_path, 'wb') as f:
+        pickle.dump({'flow_fractions': flow_fractions_by_time,
+                     'shortest_dist': shortest_dist}, f,
+                    protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def load_ecmp_cache(cache_path: str):
+    """Load Phase 2 outputs from a pickle file.
+
+    Returns:
+        (flow_fractions_by_time, shortest_dist)
+    """
+    with open(cache_path, 'rb') as f:
+        data = pickle.load(f)
+    return data['flow_fractions'], data['shortest_dist']
 
 
 def _dijkstra(nodes, adj, source):
