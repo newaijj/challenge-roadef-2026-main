@@ -57,6 +57,17 @@ except Exception:
     SparsePair = None
     HAS_CPLEX = False
 
+try:
+    from solver_build import (
+        build_vars,
+        build_sos_data,
+        build_constraints,
+        build_load_constraints,
+    )
+    HAS_CYTHON = True
+except ImportError:
+    HAS_CYTHON = False
+
 _BIN = 'B'
 _CON = 'C'
 
@@ -133,6 +144,14 @@ class CPLEXSolver:
         cpx.parameters.mip.strategy.file.set(2)
 
         # ------------------------------------------------------------------ #
+        # Pre-compute helpers shared by both build paths                      #
+        # ------------------------------------------------------------------ #
+        # Cache wp lists/sets once — used by var build, SOS, constraints,
+        # load constraints, and solution extraction.
+        wp_lists = [_wp(d_idx) for d_idx in range(len(tm.demands))]
+        wp_sets  = [set(w) for w in wp_lists]
+
+        # ------------------------------------------------------------------ #
         # Pre-compute valid (u,v) ECMP pairs per timestep                     #
         # ------------------------------------------------------------------ #
         valid_pairs = {t: set(flow_fractions_by_time.get(t, {}).keys())
@@ -154,78 +173,90 @@ class CPLEXSolver:
         # Collect all variable names before adding them to CPLEX              #
         # ------------------------------------------------------------------ #
         _t_var_collect_start = time.perf_counter()
-        var_names, var_types, var_lb, var_ub = [], [], [], []
 
-        # x[d,t,k,v]  for k in 1..max_seg-1
-        # Only created for v in the waypoint set for demand d (all nodes if unrestricted).
-        x = {}  # (d,t,k,v) -> name
-        for d_idx, demand in enumerate(tm.demands):
-            wp = _wp(d_idx)
-            for t in range(num_t):
-                for k in range(1, max_seg):
-                    for v in wp:
-                        name = f"x_{d_idx}_{t}_{k}_{v}"
-                        x[(d_idx, t, k, v)] = name
-                        var_names.append(name); var_types.append(_BIN)
-                        var_lb.append(0.0); var_ub.append(1.0)
-
-        # z[d,t,k,u,v]  for k in 1..max_seg-2, (u,v) in valid ECMP pairs or null
-        # Declared as continuous [0,1]: with marginal constraints the LP relaxation
-        # forces z to {0,1} at any integer x solution, so no branching on z is needed.
-        # Only pairs where BOTH u and v are in the waypoint set for demand d are kept.
-        z = {}  # (d,t,k,u,v) -> name
-        for d_idx, demand in enumerate(tm.demands):
-            tgt = demand.target
-            wp_set = set(_wp(d_idx))  # fast membership test
-            for t in range(num_t):
-                pairs = valid_pairs[t] | {(tgt, tgt)}
-                for k in range(1, max_seg - 1):
-                    for (u, v) in pairs:
-                        if u not in wp_set or v not in wp_set:
-                            continue
-                        name = f"z_{d_idx}_{t}_{k}_{u}_{v}"
-                        z[(d_idx, t, k, u, v)] = name
-                        var_names.append(name); var_types.append(_CON)
-                        var_lb.append(0.0); var_ub.append(1.0)
-
-        # Budget auxiliary variables (only when there are 2+ timesteps with budget)
-        # alpha1[d,v]     : |x[d,0,1,v]         - x[d,1,1,v]|
-        # alpha_L[d,u]    : |x[d,0,max_seg-1,u] - x[d,1,max_seg-1,u]|  for u!=target
-        # gamma[d,k,u,v]  : |z[d,0,k,u,v]       - z[d,1,k,u,v]|        for (u,v)!=(tgt,tgt)
-        alpha1 = {}
-        alpha_L = {}
-        gamma = {}
         budget_active = (num_t > 1 and scen.get_budget(1) is not None)
 
-        if budget_active:
+        if HAS_CYTHON:
+            (var_names, var_types, var_lb, var_ub,
+             x_col, z_col,
+             _alpha1_col, _alphaL_col, _gamma_col) = build_vars(
+                tm.demands, wp_lists, wp_sets,
+                valid_pairs, num_t, max_seg, budget_active,
+            )
+            # x / z / alpha / gamma dicts now map keys -> int column index.
+            # The budget constraint block below uses _alpha1_col etc. via
+            # column-index paths; we alias to the original names for minimal
+            # diff in that block.
+            x       = x_col
+            z       = z_col
+            alpha1  = _alpha1_col
+            alpha_L = _alphaL_col
+            gamma   = _gamma_col
+        else:
+            var_names, var_types, var_lb, var_ub = [], [], [], []
+
+            # x[d,t,k,v]  for k in 1..max_seg-1
+            x = {}  # (d,t,k,v) -> name
+            for d_idx, demand in enumerate(tm.demands):
+                wp = wp_lists[d_idx]
+                for t in range(num_t):
+                    for k in range(1, max_seg):
+                        for v in wp:
+                            name = f"x_{d_idx}_{t}_{k}_{v}"
+                            x[(d_idx, t, k, v)] = name
+                            var_names.append(name); var_types.append(_BIN)
+                            var_lb.append(0.0); var_ub.append(1.0)
+
+            # z[d,t,k,u,v]  for k in 1..max_seg-2
+            z = {}  # (d,t,k,u,v) -> name
             for d_idx, demand in enumerate(tm.demands):
                 tgt = demand.target
-                wp = _wp(d_idx)
-                wp_set = set(wp)
-                for v in wp:
-                    name = f"a1_{d_idx}_{v}"
-                    alpha1[(d_idx, v)] = name
-                    var_names.append(name); var_types.append(_CON)
-                    var_lb.append(0.0); var_ub.append(1.0)
-                for u in wp:
-                    if u == tgt:
-                        continue
-                    name = f"aL_{d_idx}_{u}"
-                    alpha_L[(d_idx, u)] = name
-                    var_names.append(name); var_types.append(_CON)
-                    var_lb.append(0.0); var_ub.append(1.0)
-                # gamma only for non-null pairs, combine valid pairs from both timesteps
-                all_pairs_d = set()
+                wp_set = wp_sets[d_idx]
                 for t in range(num_t):
-                    all_pairs_d |= valid_pairs[t]
-                for k in range(1, max_seg - 1):
-                    for (u, v) in all_pairs_d:  # excludes (tgt,tgt) by definition
-                        if u not in wp_set or v not in wp_set:
-                            continue
-                        name = f"g_{d_idx}_{k}_{u}_{v}"
-                        gamma[(d_idx, k, u, v)] = name
+                    pairs = valid_pairs[t] | {(tgt, tgt)}
+                    for k in range(1, max_seg - 1):
+                        for (u, v) in pairs:
+                            if u not in wp_set or v not in wp_set:
+                                continue
+                            name = f"z_{d_idx}_{t}_{k}_{u}_{v}"
+                            z[(d_idx, t, k, u, v)] = name
+                            var_names.append(name); var_types.append(_CON)
+                            var_lb.append(0.0); var_ub.append(1.0)
+
+            # Budget auxiliary variables
+            alpha1 = {}
+            alpha_L = {}
+            gamma = {}
+
+            if budget_active:
+                for d_idx, demand in enumerate(tm.demands):
+                    tgt = demand.target
+                    wp = wp_lists[d_idx]
+                    wp_set = wp_sets[d_idx]
+                    for v in wp:
+                        name = f"a1_{d_idx}_{v}"
+                        alpha1[(d_idx, v)] = name
                         var_names.append(name); var_types.append(_CON)
                         var_lb.append(0.0); var_ub.append(1.0)
+                    for u in wp:
+                        if u == tgt:
+                            continue
+                        name = f"aL_{d_idx}_{u}"
+                        alpha_L[(d_idx, u)] = name
+                        var_names.append(name); var_types.append(_CON)
+                        var_lb.append(0.0); var_ub.append(1.0)
+                    all_pairs_d = set()
+                    for t in range(num_t):
+                        all_pairs_d |= valid_pairs[t]
+                    for k in range(1, max_seg - 1):
+                        for (u, v) in all_pairs_d:
+                            if u not in wp_set or v not in wp_set:
+                                continue
+                            name = f"g_{d_idx}_{k}_{u}_{v}"
+                            gamma[(d_idx, k, u, v)] = name
+                            var_names.append(name); var_types.append(_CON)
+                            var_lb.append(0.0); var_ub.append(1.0)
+
 
         # u_max
         var_names.append("u_max"); var_types.append(_CON)
@@ -246,120 +277,146 @@ class CPLEXSolver:
 
         # SOS1 on x[d,t,k,*]: exactly one node per waypoint position.
         # Tells CPLEX to branch by choosing which element is 1, not by rounding each bit.
-        for d_idx in range(len(tm.demands)):
-            wp = _wp(d_idx)
-            for t in range(num_t):
-                for k in range(1, max_seg):
-                    names = [x[(d_idx, t, k, v)] for v in wp]
-                    weights = list(range(1, len(names) + 1))
-                    cpx.SOS.add(type="1",
-                                SOS=SparsePair(ind=names, val=weights))
+        if HAS_CYTHON:
+            # One bulk SOS.add call instead of D*T*K individual calls.
+            sos_data = build_sos_data(tm.demands, wp_lists, x_col, num_t, max_seg)
+            for ind, w in sos_data:
+                cpx.SOS.add(type="1", SOS=SparsePair(ind=ind, val=w))
+        else:
+            for d_idx in range(len(tm.demands)):
+                wp = wp_lists[d_idx]
+                for t in range(num_t):
+                    for k in range(1, max_seg):
+                        names = [x[(d_idx, t, k, v)] for v in wp]
+                        weights = list(range(1, len(names) + 1))
+                        cpx.SOS.add(type="1",
+                                    SOS=SparsePair(ind=names, val=weights))
 
         # ------------------------------------------------------------------ #
         # Constraints                                                          #
         # ------------------------------------------------------------------ #
         _t_con_collect_start = time.perf_counter()
-        lhs_list, senses_list, rhs_list = [], [], []
+
+        # All paths accumulate into raw ind/coef lists (no SparsePair yet).
+        # The budget block below appends to these lists via add().
+        ind_lists  = []
+        coef_lists = []
+        senses_list = []
+        rhs_list    = []
 
         def add(ind, coefs, sense, rhs):
-            lhs_list.append(SparsePair(ind, coefs))
+            ind_lists.append(ind)
+            coef_lists.append(coefs)
             senses_list.append(sense)
             rhs_list.append(rhs)
 
-        for d_idx, demand in enumerate(tm.demands):
-            tgt = demand.target
-            wp = _wp(d_idx)
-            for t in range(num_t):
-                # 1. Waypoint uniqueness: sum_v x[d,t,k,v] = 1  (over valid wp nodes)
-                for k in range(1, max_seg):
-                    ind = [x[(d_idx, t, k, v)] for v in wp]
-                    add(ind, [1.0] * len(ind), 'E', 1.0)
+        if HAS_CYTHON:
+            # Constraints 1-3: uniqueness, monotone, marginals.
+            _ci, _cc, _cs, _cr = build_constraints(
+                tm.demands, wp_lists, wp_sets,
+                valid_pairs, x_col, z_col, num_t, max_seg,
+            )
+            ind_lists.extend(_ci);   coef_lists.extend(_cc)
+            senses_list.extend(_cs); rhs_list.extend(_cr)
 
-                # 2. Monotone: x[d,t,k+1,tgt] >= x[d,t,k,tgt]
-                # tgt is always in wp, so these variables always exist.
-                for k in range(1, max_seg - 1):
-                    add([x[(d_idx, t, k + 1, tgt)], x[(d_idx, t, k, tgt)]],
-                        [1.0, -1.0], 'G', 0.0)
+            # Constraint 4: load / capacity.
+            # arc_index uses string-keyed arcs (link.from_node, link.to_node) —
+            # build_load_constraints accepts the same arc_index structure.
+            _li, _lc, _ls, _lr = build_load_constraints(
+                tm.demands, wp_lists, x_col, z_col,
+                arc_index, tm, net.links, num_t, max_seg, "u_max",
+            )
+            ind_lists.extend(_li);   coef_lists.extend(_lc)
+            senses_list.extend(_ls); rhs_list.extend(_lr)
+        else:
+            # ---- fallback pure-Python path (constraints 1-3) ----
+            for d_idx, demand in enumerate(tm.demands):
+                tgt = demand.target
+                wp = wp_lists[d_idx]
+                for t in range(num_t):
+                    # 1. Waypoint uniqueness: sum_v x[d,t,k,v] = 1
+                    for k in range(1, max_seg):
+                        ind = [x[(d_idx, t, k, v)] for v in wp]
+                        add(ind, [1.0] * len(ind), 'E', 1.0)
 
-                # 3. Marginal constraints for z: replaces McCormick triplets.
-                # For one-hot x, z[d,t,k,u,v] = x[d,t,k,u]*x[d,t,k+1,v] iff
-                #   sum_v z[d,t,k,u,v] = x[d,t,k,u]   for each u
-                #   sum_u z[d,t,k,u,v] = x[d,t,k+1,v] for each v
-                # These give the convex hull of the bilinear set (transportation polytope),
-                # tightening the LP relaxation far more than McCormick.
-                # Only pairs where both u and v are in wp_set have z variables.
-                pairs = valid_pairs[t] | {(tgt, tgt)}
-                for k in range(1, max_seg - 1):
-                    by_u = defaultdict(list)
-                    by_v = defaultdict(list)
-                    for (u, v) in pairs:
-                        zname = z.get((d_idx, t, k, u, v))
-                        if zname is not None:
-                            by_u[u].append(zname)
-                            by_v[v].append(zname)
-                    for u, znames in by_u.items():
-                        add(znames + [x[(d_idx, t, k, u)]],
-                            [1.0] * len(znames) + [-1.0], 'E', 0.0)
-                    for v, znames in by_v.items():
-                        add(znames + [x[(d_idx, t, k + 1, v)]],
-                            [1.0] * len(znames) + [-1.0], 'E', 0.0)
+                    # 2. Monotone: x[d,t,k+1,tgt] >= x[d,t,k,tgt]
+                    for k in range(1, max_seg - 1):
+                        add([x[(d_idx, t, k + 1, tgt)], x[(d_idx, t, k, tgt)]],
+                            [1.0, -1.0], 'G', 0.0)
 
-        # 4. Load / capacity: for each arc and timestep.
-        # Uses the inverted arc index so only pairs with nonzero ECMP fractions
-        # on this arc are visited — O(nnz) instead of O(N^2 * L * D * T).
-        for link in net.links:
-            arc = (link.from_node, link.to_node)
-            cap = link.capacity
-            for t in range(num_t):
-                pairs_on_arc = arc_index[t].get(arc, {})  # {(u,v): frac}
-                if not pairs_on_arc:
-                    continue
+                    # 3. Marginal constraints for z: replaces McCormick triplets.
+                    # For one-hot x, z[d,t,k,u,v] = x[d,t,k,u]*x[d,t,k+1,v] iff
+                    #   sum_v z[d,t,k,u,v] = x[d,t,k,u]   for each u
+                    #   sum_u z[d,t,k,u,v] = x[d,t,k+1,v] for each v
+                    # These give the convex hull of the bilinear set (transportation polytope),
+                    # tightening the LP relaxation far more than McCormick.
+                    # Only pairs where both u and v are in wp_set have z variables.
+                    pairs = valid_pairs[t] | {(tgt, tgt)}
+                    for k in range(1, max_seg - 1):
+                        by_u = defaultdict(list)
+                        by_v = defaultdict(list)
+                        for (u, v) in pairs:
+                            zname = z.get((d_idx, t, k, u, v))
+                            if zname is not None:
+                                by_u[u].append(zname)
+                                by_v[v].append(zname)
+                        for u, znames in by_u.items():
+                            add(znames + [x[(d_idx, t, k, u)]],
+                                [1.0] * len(znames) + [-1.0], 'E', 0.0)
+                        for v, znames in by_v.items():
+                            add(znames + [x[(d_idx, t, k + 1, v)]],
+                                [1.0] * len(znames) + [-1.0], 'E', 0.0)
 
-                # Pre-group nonzero pairs by their role for each demand:
-                #   seg0_pairs : (src_d, v)  -> frac  (first waypoint)
-                #   mid_pairs  : (u, v)      -> frac  (middle waypoints, u≠src and v≠tgt or general)
-                #   segL_pairs : (u, tgt_d)  -> frac  (last waypoint)
-                # We scan pairs_on_arc once per (arc, t) and dispatch per demand.
-
-                ind = ["u_max"]
-                coef = [-cap]
-
-                for d_idx, demand in enumerate(tm.demands):
-                    src = demand.source
-                    tgt = demand.target
-                    vol = tm.get_demand_traffic(d_idx, t)
-                    if vol == 0.0:
+            # ---- fallback pure-Python path (constraint 4: load) ----
+            # Uses the inverted arc index so only pairs with nonzero ECMP fractions
+            # on this arc are visited — O(nnz) instead of O(N^2 * L * D * T).
+            for link in net.links:
+                arc = (link.from_node, link.to_node)
+                cap = link.capacity
+                for t in range(num_t):
+                    pairs_on_arc = arc_index[t].get(arc, {})  # {(u,v): frac}
+                    if not pairs_on_arc:
                         continue
 
-                    wp = _wp(d_idx)
+                    ind = ["u_max"]
+                    coef = [-cap]
 
-                    # Segment 0: pairs (src, v) — waypoint 1 is v (v must be in wp)
-                    for v in wp:
-                        frac = pairs_on_arc.get((src, v), 0.0)
-                        if frac > 1e-15:
-                            ind.append(x[(d_idx, t, 1, v)])
-                            coef.append(vol * frac)
+                    for d_idx, demand in enumerate(tm.demands):
+                        src = demand.source
+                        tgt = demand.target
+                        vol = tm.get_demand_traffic(d_idx, t)
+                        if vol == 0.0:
+                            continue
 
-                    # Middle segments k=1..max_seg-2: pairs (u,v) in arc_index
-                    # z exists only for pairs where both u,v are in wp
-                    for k in range(1, max_seg - 1):
-                        for (u, v), frac in pairs_on_arc.items():
-                            zname = z.get((d_idx, t, k, u, v))
-                            if zname:
-                                ind.append(zname)
+                        wp = wp_lists[d_idx]
+
+                        # Segment 0: pairs (src, v) — waypoint 1 is v (v must be in wp)
+                        for v in wp:
+                            frac = pairs_on_arc.get((src, v), 0.0)
+                            if frac > 1e-15:
+                                ind.append(x[(d_idx, t, 1, v)])
                                 coef.append(vol * frac)
 
-                    # Last segment: pairs (u, tgt) — waypoint max_seg-1 is u (u must be in wp)
-                    for u in wp:
-                        frac = pairs_on_arc.get((u, tgt), 0.0)
-                        if frac > 1e-15:
-                            ind.append(x[(d_idx, t, max_seg - 1, u)])
-                            coef.append(vol * frac)
+                        # Middle segments k=1..max_seg-2: pairs (u,v) in arc_index
+                        # z exists only for pairs where both u,v are in wp
+                        for k in range(1, max_seg - 1):
+                            for (u, v), frac in pairs_on_arc.items():
+                                zname = z.get((d_idx, t, k, u, v))
+                                if zname:
+                                    ind.append(zname)
+                                    coef.append(vol * frac)
 
-                if len(ind) > 1:
-                    add(ind, coef, 'L', 0.0)
+                        # Last segment: pairs (u, tgt) — waypoint max_seg-1 is u (u must be in wp)
+                        for u in wp:
+                            frac = pairs_on_arc.get((u, tgt), 0.0)
+                            if frac > 1e-15:
+                                ind.append(x[(d_idx, t, max_seg - 1, u)])
+                                coef.append(vol * frac)
 
-        # 5. Budget constraint
+                    if len(ind) > 1:
+                        add(ind, coef, 'L', 0.0)
+
+        # 5. Budget constraint — pure Python for both paths (low iteration count).
         if budget_active:
             kappa = scen.get_budget(1)
             budget_ind = []
@@ -367,7 +424,7 @@ class CPLEXSolver:
 
             for d_idx, demand in enumerate(tm.demands):
                 tgt = demand.target
-                wp = _wp(d_idx)
+                wp = wp_lists[d_idx]
 
                 # alpha1: |x[d,0,1,v] - x[d,1,1,v]|  for every v in wp
                 for v in wp:
@@ -408,16 +465,16 @@ class CPLEXSolver:
                             continue
                         # If z variable absent for a timestep, treat as 0 (pair infeasible)
                         g_ind = [gname]
-                        if z0name:
+                        if z0name is not None:
                             g_ind.append(z0name)
-                        if z1name:
+                        if z1name is not None:
                             g_ind.append(z1name)
 
                         # gamma >= z0 - z1
-                        coef_pos = [1.0] + ([-1.0] if z0name else []) + ([1.0] if z1name else [])
+                        coef_pos = [1.0] + ([-1.0] if z0name is not None else []) + ([1.0] if z1name is not None else [])
                         add(g_ind, coef_pos, 'G', 0.0)
                         # gamma >= z1 - z0
-                        coef_neg = [1.0] + ([1.0] if z0name else []) + ([-1.0] if z1name else [])
+                        coef_neg = [1.0] + ([1.0] if z0name is not None else []) + ([-1.0] if z1name is not None else [])
                         add(g_ind, coef_neg, 'G', 0.0)
 
                         budget_ind.append(gname)
@@ -428,7 +485,8 @@ class CPLEXSolver:
 
         _t_con_add_start = time.perf_counter()
         cpx.linear_constraints.add(
-            lin_expr=lhs_list,
+            lin_expr=[SparsePair(ind=i, val=c)
+                      for i, c in zip(ind_lists, coef_lists)],
             senses=senses_list,
             rhs=rhs_list
         )
@@ -447,7 +505,7 @@ class CPLEXSolver:
         start_vars, start_vals = [], []
         for d_idx, demand in enumerate(tm.demands):
             tgt = demand.target
-            wp = _wp(d_idx)
+            wp = wp_lists[d_idx]
             for t in range(num_t):
                 for k in range(1, max_seg):
                     for v in wp:
@@ -464,14 +522,15 @@ class CPLEXSolver:
         # Timing report                                                        #
         # ------------------------------------------------------------------ #
         _t_extract_start = time.perf_counter()
+        _cython_tag = " (cython)" if HAS_CYTHON else " (python)"
         _timings = {
-            "var_collect":  _t_var_add_start   - _t_var_collect_start,
-            "var_add":      _t_sos_start        - _t_var_add_start,
-            "sos_add":      _t_con_collect_start - _t_sos_start,
-            "con_collect":  _t_con_add_start    - _t_con_collect_start,
-            "con_add":      _t_obj_start        - _t_con_add_start,
-            "obj_warmstart":_t_solve_start      - _t_obj_start,
-            "cpx_solve":    _t_solve_end        - _t_solve_start,
+            "var_collect" + _cython_tag: _t_var_add_start   - _t_var_collect_start,
+            "var_add":                   _t_sos_start        - _t_var_add_start,
+            "sos_add" + _cython_tag:     _t_con_collect_start - _t_sos_start,
+            "con_collect" + _cython_tag: _t_con_add_start    - _t_con_collect_start,
+            "con_add":                   _t_obj_start        - _t_con_add_start,
+            "obj_warmstart":             _t_solve_start      - _t_obj_start,
+            "cpx_solve":                 _t_solve_end        - _t_solve_start,
         }
         _total_build = _t_solve_start - _t0
         _total_all   = _t_solve_end   - _t0
@@ -495,7 +554,7 @@ class CPLEXSolver:
         for d_idx, demand in enumerate(tm.demands):
             src = demand.source  # noqa: F841 (kept for clarity)
             tgt = demand.target
-            wp = _wp(d_idx)
+            wp = wp_lists[d_idx]
             for t in range(num_t):
                 # Per the problem spec, source and target are NOT waypoints.
                 # The segment path ⟨s, w1, ..., wl, t⟩ has l intermediate

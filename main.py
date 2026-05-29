@@ -10,6 +10,7 @@ import sys
 import json
 from pathlib import Path
 from typing import Dict, Any
+import traceback
 
 from data_parser import load_network, load_traffic_matrix, load_scenario, validate_data_consistency
 from solution_formatter import build_srpaths_from_waypoints, save_srpaths
@@ -83,6 +84,7 @@ def solve_instance(instance_name: str, checker_path: str,
         if not segment_paths:
             raise RuntimeError("Solver returned empty solution")
     except Exception as e:
+        traceback.print_exc()
         print(f"CPLEX solver failed or not available: {e}. Falling back to direct routing.")
         # Greedy fallback: route each demand directly (source -> target), no intermediate waypoints
         segment_paths = {
