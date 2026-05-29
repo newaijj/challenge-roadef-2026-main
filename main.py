@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, Any
 
 from data_parser import load_network, load_traffic_matrix, load_scenario, validate_data_consistency
-from solution_formatter import build_srpaths_from_edge_selection, save_srpaths
+from solution_formatter import build_srpaths_from_waypoints, save_srpaths
 from checker_runner import run_checker, print_summary_report, save_results_json
 
 from path_enum import compute_ecmp_fractions
@@ -37,48 +37,23 @@ def solve_instance(instance_name: str, checker_path: str) -> Dict[str, Any]:
     # Phase 2: compute ECMP flow fractions per (s,t) pair at each timestep
     flow_fractions_by_time, shortest_dist = compute_ecmp_fractions(network, scenario)
 
-    # Derive the set of traversed edges per (s,t) pair for the solver
-    valid_edges_by_time = {
-        tstep: {pair: set(fracs.keys()) for pair, fracs in per_pair.items()}
-        for tstep, per_pair in flow_fractions_by_time.items()
-    }
-
-    # Phase 3: CPLEX solver
+    # Phase 3: CPLEX solver (waypoint formulation)
     solver = CPLEXSolver(network, traffic, scenario, time_limit=300)
     try:
-        edge_selection = solver.build_and_solve(valid_edges_by_time, shortest_dist)
+        segment_paths = solver.build_and_solve(flow_fractions_by_time, shortest_dist)
+        if not segment_paths:
+            raise RuntimeError("Solver returned empty solution")
     except Exception as e:
-        print(f"CPLEX solver failed or not available: {e}. Falling back to greedy routing.")
-        # Greedy fallback: BFS on per-timestep valid edges to find a shortest-path
-        edge_selection = {}
-        demands_info = [(d.source, d.target) for d in traffic.demands]
-        from collections import deque
-        for d_idx, demand in enumerate(traffic.demands):
-            s = demand.source
-            t = demand.target
-            for timestep in range(traffic.num_time_slots):
-                per_pair = valid_edges_by_time.get(timestep, {})
-                allowed = per_pair.get((s, t), set())
-                q = deque()
-                q.append((s, [s]))
-                used_edges = set()
-                found = False
-                visited = set([s])
-                while q and not found:
-                    node, path = q.popleft()
-                    if node == t:
-                        for i in range(len(path)-1):
-                            used_edges.add((path[i], path[i+1]))
-                        found = True
-                        break
-                    for (u, v) in allowed:
-                        if u == node and v not in visited:
-                            visited.add(v)
-                            q.append((v, path + [v]))
-                edge_selection[(d_idx, timestep)] = used_edges
+        print(f"CPLEX solver failed or not available: {e}. Falling back to direct routing.")
+        # Greedy fallback: route each demand directly (source -> target), no intermediate waypoints
+        segment_paths = {
+            (d_idx, t): [demand.source, demand.target]
+            for d_idx, demand in enumerate(traffic.demands)
+            for t in range(traffic.num_time_slots)
+        }
 
     # Phase 4: reconstruct srpaths
-    srpaths = build_srpaths_from_edge_selection(edge_selection, demands_info)
+    srpaths = build_srpaths_from_waypoints(segment_paths)
     solution_file = f"solutions/{instance_name}-solution.json"
     save_srpaths(srpaths, solution_file)
 

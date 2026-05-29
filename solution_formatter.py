@@ -100,6 +100,21 @@ def validate_srpaths(srpaths: List[Dict], num_demands: int, num_time_slots: int)
                 raise ValueError(f'Missing srpaths entry for demand {d}, time {t}')
 
 
+def build_srpaths_from_waypoints(segment_paths: Dict[Tuple[int, int], list]) -> List[Dict]:
+    """Build srpaths list from waypoint sequences returned by the waypoint solver.
+
+    Args:
+        segment_paths: dict (d_idx, t) -> list of vertex labels [source, w1, ..., target]
+
+    Returns:
+        List of srpaths entries with keys 'd', 't', 'w'
+    """
+    srpaths = []
+    for (d, t), waypoints in segment_paths.items():
+        srpaths.append({'d': d, 't': t, 'w': waypoints})
+    return srpaths
+
+
 def build_srpaths_from_edge_selection(edge_selection: Dict[Tuple[int,int], Set[Tuple[str,str]]], demands_info: List[Tuple[str,str]]) -> List[Dict]:
     """
     Build srpaths list from edge selection mapping.
