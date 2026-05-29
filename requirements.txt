@@ -1,0 +1,3 @@
+# Python dependencies for this repository
+matplotlib>=3.0
+cplex

@@ -1,0 +1,8 @@
+{
+  "returncode": 255,
+  "stdout": "{\"valid\":false}\n",
+  "stderr": "",
+  "parsed": {
+    "valid": false
+  }
+}
