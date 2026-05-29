@@ -15,6 +15,18 @@ Middle-segment auxiliary z[d,t,k,u,v] in {0,1} linearises x[d,t,k,u]*x[d,t,k+1,v
 for k=1..max_seg-2. Boundary segments (k=0 and k=max_seg-1) have one fixed
 endpoint, so their load contribution is already linear in x.
 
+z is linked to x via marginal (transportation-polytope) constraints rather than
+McCormick triplets:
+  sum_v z[d,t,k,u,v] = x[d,t,k,u]    for each u   (row marginals)
+  sum_u z[d,t,k,u,v] = x[d,t,k+1,v]  for each v   (column marginals)
+These 2N constraints per (d,t,k) replace the 3*(P+1) McCormick constraints and
+give the convex hull of the bilinear set exactly, since x is one-hot and z is
+a rank-1 outer product of two one-hot vectors (transportation polytope).
+Complexity: O(N) constraints per (d,t,k) vs O(N^2) for McCormick.
+
+x[d,t,k,*] variables are declared as SOS1 sets so CPLEX branches by choosing
+which element is 1 rather than rounding each binary independently.
+
 Load on arc a from demand d at time t:
   traffic(d,t) * (
     sum_v  r(source_d, v, a, t) * x[d,t,1,v]            # segment 0
@@ -32,6 +44,7 @@ Returns:
 """
 
 from typing import Dict, Tuple
+from collections import defaultdict
 import math
 
 try:
@@ -158,6 +171,16 @@ class CPLEXSolver:
 
         cpx.variables.add(names=var_names, types=var_types, lb=var_lb, ub=var_ub)
 
+        # SOS1 on x[d,t,k,*]: exactly one node per waypoint position.
+        # Tells CPLEX to branch by choosing which element is 1, not by rounding each bit.
+        for d_idx in range(len(tm.demands)):
+            for t in range(num_t):
+                for k in range(1, max_seg):
+                    names = [x[(d_idx, t, k, v)] for v in nodes]
+                    weights = list(range(1, len(names) + 1))
+                    cpx.SOS.add(type="1",
+                                SOS=SparsePair(ind=names, val=weights))
+
         # ------------------------------------------------------------------ #
         # Constraints                                                          #
         # ------------------------------------------------------------------ #
@@ -181,18 +204,27 @@ class CPLEXSolver:
                     add([x[(d_idx, t, k + 1, tgt)], x[(d_idx, t, k, tgt)]],
                         [1.0, -1.0], 'G', 0.0)
 
-                # 3. z linearisation for middle segments
+                # 3. Marginal constraints for z: replaces McCormick triplets.
+                # For one-hot x, z[d,t,k,u,v] = x[d,t,k,u]*x[d,t,k+1,v] iff
+                #   sum_v z[d,t,k,u,v] = x[d,t,k,u]   for each u
+                #   sum_u z[d,t,k,u,v] = x[d,t,k+1,v] for each v
+                # These give the convex hull of the bilinear set (transportation polytope),
+                # tightening the LP relaxation far more than McCormick.
                 pairs = valid_pairs[t] | {(tgt, tgt)}
                 for k in range(1, max_seg - 1):
+                    by_u = defaultdict(list)
+                    by_v = defaultdict(list)
                     for (u, v) in pairs:
                         zname = z.get((d_idx, t, k, u, v))
-                        if zname is None:
-                            continue
-                        xu = x[(d_idx, t, k, u)]
-                        xv = x[(d_idx, t, k + 1, v)]
-                        add([zname, xu],          [1.0, -1.0], 'L', 0.0)
-                        add([zname, xv],          [1.0, -1.0], 'L', 0.0)
-                        add([zname, xu, xv],      [1.0, -1.0, -1.0], 'G', -1.0)
+                        if zname is not None:
+                            by_u[u].append(zname)
+                            by_v[v].append(zname)
+                    for u, znames in by_u.items():
+                        add(znames + [x[(d_idx, t, k, u)]],
+                            [1.0] * len(znames) + [-1.0], 'E', 0.0)
+                    for v, znames in by_v.items():
+                        add(znames + [x[(d_idx, t, k + 1, v)]],
+                            [1.0] * len(znames) + [-1.0], 'E', 0.0)
 
         # 4. Load / capacity: for each arc and timestep
         for link in net.links:

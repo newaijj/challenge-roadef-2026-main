@@ -18,6 +18,7 @@ from checker_runner import run_checker, print_summary_report, save_results_json
 from path_enum import compute_ecmp_fractions
 from solver import CPLEXSolver
 
+SOLVER_TIMEOUT_SECONDS = 60
 
 def ensure_solutions_dir():
     os.makedirs('solutions', exist_ok=True)
@@ -38,7 +39,7 @@ def solve_instance(instance_name: str, checker_path: str) -> Dict[str, Any]:
     flow_fractions_by_time, shortest_dist = compute_ecmp_fractions(network, scenario)
 
     # Phase 3: CPLEX solver (waypoint formulation)
-    solver = CPLEXSolver(network, traffic, scenario, time_limit=300)
+    solver = CPLEXSolver(network, traffic, scenario, time_limit=SOLVER_TIMEOUT_SECONDS)
     try:
         segment_paths = solver.build_and_solve(flow_fractions_by_time, shortest_dist)
         if not segment_paths:
