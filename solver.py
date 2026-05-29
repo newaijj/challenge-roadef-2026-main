@@ -71,13 +71,14 @@ except ImportError:
 _BIN = 'B'
 _CON = 'C'
 
-
 class CPLEXSolver:
-    def __init__(self, network, traffic_matrix, scenario, time_limit: int = 60):
+    def __init__(self, network, traffic_matrix, scenario, time_limit: int = 60,
+                 max_segments: int = None):
         self.network = network
         self.traffic = traffic_matrix
         self.scenario = scenario
         self.time_limit = time_limit
+        self.max_segments = max_segments
 
     def build_and_solve(self, flow_fractions_by_time, _shortest_dist=None,
                         waypoint_sets=None):
@@ -103,7 +104,7 @@ class CPLEXSolver:
         net = self.network
         tm = self.traffic
         scen = self.scenario
-        max_seg = scen.max_segments  # e.g. 6
+        max_seg = scen.max_segments if self.max_segments is None else self.max_segments
         nodes = net.nodes
         num_t = tm.num_time_slots
 

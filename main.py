@@ -30,7 +30,8 @@ def ensure_solutions_dir():
 
 def solve_instance(instance_name: str, checker_path: str,
                    centrality_k: int = None,
-                   stretch_factor: float = None) -> Dict[str, Any]:
+                   stretch_factor: float = None,
+                   max_segments: int = None) -> Dict[str, Any]:
     net_file = f"setA/{instance_name}-net.json"
     tm_file = f"setA/{instance_name}-tm.json"
     scenario_file = f"setA/{instance_name}-scenario.json"
@@ -76,7 +77,8 @@ def solve_instance(instance_name: str, checker_path: str,
         )
 
     # Phase 3: CPLEX solver (waypoint formulation)
-    solver = CPLEXSolver(network, traffic, scenario, time_limit=SOLVER_TIMEOUT_SECONDS)
+    solver = CPLEXSolver(network, traffic, scenario, time_limit=SOLVER_TIMEOUT_SECONDS,
+                         max_segments=max_segments)
     try:
         segment_paths = solver.build_and_solve(
             flow_fractions_by_time, shortest_dist, waypoint_sets=waypoint_sets
@@ -143,6 +145,13 @@ def main():
             "Disabled by default."
         ),
     )
+    parser.add_argument(
+        "--max-segments", type=int, default=None, metavar="M",
+        help=(
+            "Override the scenario's max_segments value for the MIP solver. "
+            "Defaults to None (use the value from the scenario file)."
+        ),
+    )
     args = parser.parse_args()
 
     checker_path = 'checker/src/checker-v1.0.0-x86-64_linux'
@@ -167,6 +176,7 @@ def main():
                 instance, checker_path,
                 centrality_k=args.centrality_k,
                 stretch_factor=args.stretch,
+                max_segments=args.max_segments,
             )
             results.append(res)
             print(f"Done {instance}: status={res['status']}")
